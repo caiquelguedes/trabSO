@@ -133,6 +133,8 @@ static void myFSSplitPath (const char *path, char *parent, size_t parentSize,
                            char *base, size_t baseSize);
 static int myFSResolveDirPath (Disk *d, const char *path, int create,
                                Inode **out);
+static int myFSInodeIsOpen (Disk *d, unsigned int number);
+static void myFSFreeInodeTree (Disk *d, Inode *i);
 
 // ---------------------------------------------------------------------------
 // Funcoes auxiliares de disco / superbloco / mapa de bits
@@ -613,6 +615,26 @@ static int myFSResolveDirPath (Disk *d, const char *path, int create,
 	return 1;
 }
 
+// Um i-node so' pode ser realmente liberado se nenhum descritor o estiver
+// usando (caso contrario o ponteiro myFSDesc[].inode ficaria pendurado).
+static int myFSInodeIsOpen (Disk *d, unsigned int number) {
+	for (int fd = 0; fd < MAX_FDS; fd++)
+		if (myFSDesc[fd].status && myFSDesc[fd].d == d &&
+		    inodeGetNumber (myFSDesc[fd].inode) == number)
+			return 1;
+	return 0;
+}
+
+// Libera todos os blocos do arquivo e zera o i-node (inclusive extensoes).
+static void myFSFreeInodeTree (Disk *d, Inode *i) {
+	for (unsigned int b = 0; b < myFSsb.numDataBlocks; b++) {
+		unsigned int addr = myFSGetBlockAddr (d, i, b);
+		if (!addr) break;
+		myFSBlockFree (addr);
+	}
+	inodeClear (i);
+}
+
 //Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
@@ -877,8 +899,15 @@ int myFSClose (int fd) {
 //criando o diretorio se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpenDir (Disk *d, const char *path) {
-	(void)d; (void)path;
-	return -1;
+	if (!myFSMounted || !d || d != myFSDisk || !path) return -1;
+
+	// create=1: caminhos como /home/moreno/ criam os diretorios intermedios.
+	Inode *dir = NULL;
+	if (myFSResolveDirPath (d, path, 1, &dir) != 1) return -1;
+
+	int fd = myFSNewDesc (d, dir, FILETYPE_DIR);
+	if (fd < 0) free (dir);
+	return fd;
 }
 
 //Funcao para a leitura de um diretorio, identificado por um descritor
@@ -889,8 +918,23 @@ int myFSOpenDir (Disk *d, const char *path) {
 //Retorna 1 se uma entrada foi lida, 0 se fim de diretorio ou -1 caso
 //mal sucedido
 int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
-	(void)fd; (void)filename; (void)inumber;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_DIR || !filename || !inumber) return -1;
+
+	unsigned int count = inodeGetFileSize (desc->inode) / MYFS_DIRENTRY_SIZE;
+	if (desc->pos >= count) return 0; // fim do diretorio
+
+	unsigned char entry[MYFS_DIRENTRY_SIZE];
+	if (myFSReadBytes (desc->d, desc->inode, desc->pos * MYFS_DIRENTRY_SIZE,
+	                   entry, MYFS_DIRENTRY_SIZE) < 0) return -1;
+
+	entry[MYFS_DIRNAME_SIZE - 1] = '\0';
+	strncpy (filename, (char *)entry, MAX_FILENAME_LENGTH);
+	filename[MAX_FILENAME_LENGTH] = '\0';
+	char2ul (&entry[MYFS_DIRNAME_SIZE], inumber);
+
+	desc->pos++; // proxima entrada na proxima chamada
+	return 1;
 }
 
 //Funcao para adicionar uma entrada a um diretorio, identificado por um
@@ -898,8 +942,28 @@ int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
 //por filename e apontara' para o numero de i-node indicado por inumber.
 //Retorna 0 caso bem sucedido, ou -1 caso contrario.
 int myFSLink (int fd, const char *filename, unsigned int inumber) {
-	(void)fd; (void)filename; (void)inumber;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_DIR || !filename) return -1;
+	if (inumber == 0 || inumber > myFSMaxInode()) return -1;
+
+	// Verifica se o i-node apontado existe e contem um arquivo valido.
+	Inode *target = inodeLoad (inumber, desc->d);
+	if (!target || inodeGetFileType (target) == 0) {
+		free (target);
+		return -1;
+	}
+	free (target);
+
+	if (myFSDirAdd (desc->d, desc->inode, filename, inumber) < 0) return -1;
+
+	// Uma nova entrada aumenta o contador de referencias do arquivo.
+	target = inodeLoad (inumber, desc->d);
+	if (target) {
+		inodeSetRefCount (target, inodeGetRefCount (target) + 1);
+		inodeSave (target);
+		free (target);
+	}
+	return 0;
 }
 
 //Funcao para remover uma entrada existente em um diretorio,
@@ -907,15 +971,42 @@ int myFSLink (int fd, const char *filename, unsigned int inumber) {
 //identificada pelo nome indicado em filename. Retorna 0 caso bem
 //sucedido, ou -1 caso contrario.
 int myFSUnlink (int fd, const char *filename) {
-	(void)fd; (void)filename;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_DIR || !filename) return -1;
+
+	unsigned int number = 0;
+	if (myFSDirRemove (desc->d, desc->inode, filename, &number) < 0) return -1;
+
+	Inode *target = inodeLoad (number, desc->d);
+	if (target) {
+		unsigned int refs = inodeGetRefCount (target);
+		if (refs > 0) refs--;
+		inodeSetRefCount (target, refs);
+
+		if (refs == 0 && number != myFSsb.rootInode &&
+		    !myFSInodeIsOpen (desc->d, number))
+			myFSFreeInodeTree (desc->d, target); // apaga blocos e i-node
+		else
+			inodeSave (target);
+		free (target);
+	}
+	return 0;
 }
 
 //Funcao para fechar um diretorio, identificado por um descritor de
 //arquivo existente. Retorna 0 caso bem sucedido, ou -1 caso contrario.
 int myFSCloseDir (int fd) {
-	(void)fd;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_DIR) return -1;
+
+	int result = inodeSave (desc->inode) == 0 ? 0 : -1;
+	free (desc->inode);
+	desc->inode = NULL;
+	desc->d = NULL;
+	desc->pos = 0;
+	desc->type = 0;
+	desc->status = 0;
+	return result;
 }
 
 //Funcao para instalar seu sistema de arquivos no S.O., registrando-o junto
