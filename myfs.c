@@ -149,17 +149,45 @@ static void myFSZeroSector (Disk *d, unsigned long sector) {
 	diskWriteSector (d, sector, zeros);
 }
 
-// Inicializa todos os slots da area de i-nodes. Apos zerar os setores e'
-// preciso gravar o campo "numero" de cada slot: inodeFindFreeInode() devolve
-// inodeGetNumber() do i-node encontrado e, se esse campo estiver em zero,
-// nunca considera o slot livre. inodeCreate() ja' escreve numero + campos
-// zerados no disco, exatamente o estado de "i-node livre".
+// Em alguns ambientes o arquivo que simula o disco e' aberto em modo texto;
+// nesse caso o byte 0x0A gravado e' expandido para 0x0D 0x0A. Para manter o
+// alinhamento dos setores, os slots cujo numero contem 0x0A sao marcados como
+// ocupados e nunca sao entregues por inodeFindFreeInode(). Nos demais, grava-
+// mos o numero do slot com os enderecos de bloco zerados: e' exatamente o
+// estado de "i-node livre" que a API inode.h espera encontrar.
+static int myFSNumberHasNewline (unsigned int number) {
+	for (size_t b = 0; b < sizeof (number); b++)
+		if (((unsigned char *)&number)[b] == 0x0A) return 1;
+	return 0;
+}
+
 static int myFSInitInodeArea (Disk *d) {
+	unsigned int perSector = inodeNumInodesPerSector();
+	unsigned int words = DISK_SECTORDATASIZE /
+	                     (perSector * sizeof (unsigned int));
+	unsigned int inodeBytes = words * sizeof (unsigned int);
+	unsigned int numberWord = words - 2; // ultimos dois campos: number e next
 	unsigned int max = myFSMaxInode();
-	for (unsigned int number = 1; number <= max; number++) {
-		Inode *i = inodeCreate (number, d);
-		if (!i) return -1;
-		free (i);
+
+	for (unsigned int sector = 0; sector < MYFS_INODE_SECTORS; sector++) {
+		unsigned char buf[DISK_SECTORDATASIZE];
+		memset (buf, 0, sizeof (buf));
+
+		for (unsigned int k = 0; k < perSector; k++) {
+			unsigned int n = sector * perSector + k + 1;
+			if (n > max) break;
+			unsigned int off = k * inodeBytes;
+
+			if (myFSNumberHasNewline (n)) {
+				// Bloco 0 diferente de zero => slot nao sera considerado livre.
+				buf[off] = 1;
+			} else {
+				ul2char (n, &buf[off + numberWord * sizeof (unsigned int)]);
+			}
+		}
+
+		if (diskWriteSector (d, inodeAreaBeginSector() + sector, buf) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -737,7 +765,8 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 		inodeSetGroupOwner (root, 0);
 		inodeSetPermission (root, 0755);
 		inodeSetRefCount (root, 1);
-		ok = inodeAddBlock (root, rootBlock) == 0 && inodeSave (root) == 0;
+		ok = inodeAddBlock (root, rootBlock) == 0 &&
+		     inodeSave (root) == 0;
 		free (root);
 	}
 
