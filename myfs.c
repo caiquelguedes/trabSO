@@ -98,6 +98,42 @@ static unsigned int myFSBlockAlloc (void);
 static void myFSBlockFree (unsigned int blockAddr);
 static unsigned int myFSMaxInode (void);
 
+// Descritores
+static MyFSDesc *myFSGetDesc (int fd);
+static int myFSNewDesc (Disk *d, Inode *inode, int type);
+
+// Cadeia de extensoes de i-node (os 8 primeiros enderecos estao no i-node
+// principal; os demais ficam em i-nodes de extensao encadeados pela API)
+static unsigned int myFSExtBlockCount (void);
+static Inode *myFSGetExtension (Disk *d, Inode *first, unsigned int extNum);
+static unsigned int myFSExtensionItem (Inode *ext, unsigned int item);
+static unsigned int myFSGetBlockAddr (Disk *d, Inode *i, unsigned int blockNum);
+
+// Leitura/escrita de bytes, atravessando blocos (e alocando quando necessario)
+static int myFSBlockReadPartial (Disk *d, unsigned int base, unsigned int off,
+                                 unsigned char *buf, unsigned int len);
+static int myFSBlockWritePartial (Disk *d, unsigned int base, unsigned int off,
+                                  const unsigned char *buf, unsigned int len);
+static int myFSReadBytes (Disk *d, Inode *i, unsigned int offset,
+                          unsigned char *buf, unsigned int len);
+static int myFSWriteBytes (Disk *d, Inode *i, unsigned int offset,
+                           const unsigned char *buf, unsigned int len);
+
+// Criacao de i-nodes e operacoes sobre entradas de diretorio
+static unsigned int myFSFreeInodeNumber (Disk *d);
+static Inode *myFSCreateInode (Disk *d, unsigned int type);
+static int myFSDirFind (Disk *d, Inode *dir, const char *name,
+                        unsigned int *inodeNumber, unsigned int *index);
+static int myFSDirAdd (Disk *d, Inode *dir, const char *name,
+                       unsigned int inodeNumber);
+static int myFSDirRemove (Disk *d, Inode *dir, const char *name,
+                          unsigned int *inodeNumber);
+static void myFSPathNormalize (const char *path, char *out, size_t outSize);
+static void myFSSplitPath (const char *path, char *parent, size_t parentSize,
+                           char *base, size_t baseSize);
+static int myFSResolveDirPath (Disk *d, const char *path, int create,
+                               Inode **out);
+
 // ---------------------------------------------------------------------------
 // Funcoes auxiliares de disco / superbloco / mapa de bits
 // ---------------------------------------------------------------------------
@@ -201,6 +237,380 @@ static void myFSBlockFree (unsigned int blockAddr) {
 // Maior numero de i-node que cabe na area reservada.
 static unsigned int myFSMaxInode (void) {
 	return MYFS_INODE_SECTORS * inodeNumInodesPerSector();
+}
+
+// ---------------------------------------------------------------------------
+// Descritores de arquivo internos
+// ---------------------------------------------------------------------------
+
+static MyFSDesc *myFSGetDesc (int fd) {
+	if (fd < 1 || fd > MAX_FDS) return NULL;
+	return myFSDesc[fd-1].status ? &myFSDesc[fd-1] : NULL;
+}
+
+// Escolhe o menor descritor livre. Os descritores do VFS comecam em 1.
+static int myFSNewDesc (Disk *d, Inode *inode, int type) {
+	for (int fd = 0; fd < MAX_FDS; fd++)
+		if (!myFSDesc[fd].status) {
+			myFSDesc[fd].status = 1;
+			myFSDesc[fd].type = type;
+			myFSDesc[fd].d = d;
+			myFSDesc[fd].inode = inode;
+			myFSDesc[fd].pos = 0;
+			return fd + 1;
+		}
+	return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Enderecos de bloco: os 8 primeiros ficam no i-node principal; os seguintes
+// ficam em i-nodes de extensao encadeados por inodeAddBlock().
+// ---------------------------------------------------------------------------
+
+// Quantidade de enderecos de bloco em um i-node de extensao. E' derivada da
+// API publica: INODE_SIZE = 512/(inodesPorSetor*sizeof(unsigned int)) e dois
+// campos sao reservados para numero/next.
+static unsigned int myFSExtBlockCount (void) {
+	unsigned int inodeWords = DISK_SECTORDATASIZE /
+		(inodeNumInodesPerSector() * sizeof (unsigned int));
+	return inodeWords > 2 ? inodeWords - 2 : 0;
+}
+
+// Retorna a extNum-esima extensao (extNum >= 1) do i-node principal.
+static Inode *myFSGetExtension (Disk *d, Inode *first, unsigned int extNum) {
+	unsigned int next = inodeGetNextNumber (first);
+	for (unsigned int e = 1; e < extNum && next; e++) {
+		Inode *cur = inodeLoad (next, d);
+		if (!cur) return NULL;
+		next = inodeGetNextNumber (cur);
+		free (cur);
+	}
+	return next ? inodeLoad (next, d) : NULL;
+}
+
+// Nos i-nodes de extensao, os "atributos" (itens 8 a 13) sao reaproveitados
+// pela API inode.c como enderecos de bloco. Como nao ha' acesso direto ao
+// vetor interno, usamos os getters publicos correspondentes a cada posicao.
+static unsigned int myFSExtensionItem (Inode *ext, unsigned int item) {
+	if (item < inodeNumBlockAddresses()) return inodeGetBlockAddr (ext, item);
+	switch (item) {
+		case 8:  return inodeGetFileType (ext);
+		case 9:  return inodeGetFileSize (ext);
+		case 10: return inodeGetOwner (ext);
+		case 11: return inodeGetGroupOwner (ext);
+		case 12: return inodeGetPermission (ext);
+		case 13: return inodeGetRefCount (ext);
+		default: return 0;
+	}
+}
+
+// Traduz a posicao logica blockNum no arquivo para o setor inicial do bloco.
+// Nao usamos inodeGetBlockAddr() para extensoes porque essa funcao pressoe
+// uma cadeia completa e nao trata o caso "sem extensao" com seguranca.
+static unsigned int myFSGetBlockAddr (Disk *d, Inode *i, unsigned int blockNum) {
+	unsigned int direct = inodeNumBlockAddresses();
+	if (blockNum < direct) return inodeGetBlockAddr (i, blockNum);
+
+	unsigned int cap = myFSExtBlockCount();
+	if (!cap) return 0;
+
+	unsigned int extNum = 1 + (blockNum - direct) / cap;
+	unsigned int item = (blockNum - direct) % cap;
+	Inode *ext = myFSGetExtension (d, i, extNum);
+	if (!ext) return 0;
+
+	unsigned int addr = myFSExtensionItem (ext, item);
+	free (ext);
+	return addr;
+}
+
+// ---------------------------------------------------------------------------
+// Leitura/escrita de um trecho dentro de UM bloco. O disco so' permite
+// transferir setores inteiros, entao fazemos leitura-modificacao-escrita.
+// ---------------------------------------------------------------------------
+
+static int myFSBlockReadPartial (Disk *d, unsigned int base, unsigned int off,
+                                 unsigned char *buf, unsigned int len) {
+	if (len == 0) return 0;
+	if (off + len > myFSsb.blockSize) return -1;
+
+	unsigned int firstSec = off / DISK_SECTORDATASIZE;
+	unsigned int lastSec = (off + len - 1) / DISK_SECTORDATASIZE;
+	unsigned int done = 0;
+	unsigned char sector[DISK_SECTORDATASIZE];
+
+	for (unsigned int s = firstSec; s <= lastSec; s++) {
+		if (diskReadSector (d, base + s, sector) < 0) return -1;
+
+		unsigned int start = (s == firstSec) ? off % DISK_SECTORDATASIZE : 0;
+		unsigned int end = (s == lastSec)
+			? ((off + len) % DISK_SECTORDATASIZE == 0
+			   ? DISK_SECTORDATASIZE
+			   : (off + len) % DISK_SECTORDATASIZE)
+			: DISK_SECTORDATASIZE;
+		memcpy (buf + done, sector + start, end - start);
+		done += end - start;
+	}
+	return 0;
+}
+
+static int myFSBlockWritePartial (Disk *d, unsigned int base, unsigned int off,
+                                  const unsigned char *buf, unsigned int len) {
+	if (len == 0) return 0;
+	if (off + len > myFSsb.blockSize) return -1;
+
+	unsigned int firstSec = off / DISK_SECTORDATASIZE;
+	unsigned int lastSec = (off + len - 1) / DISK_SECTORDATASIZE;
+	unsigned int done = 0;
+	unsigned char sector[DISK_SECTORDATASIZE];
+
+	for (unsigned int s = firstSec; s <= lastSec; s++) {
+		if (diskReadSector (d, base + s, sector) < 0) return -1;
+
+		unsigned int start = (s == firstSec) ? off % DISK_SECTORDATASIZE : 0;
+		unsigned int end = (s == lastSec)
+			? ((off + len) % DISK_SECTORDATASIZE == 0
+			   ? DISK_SECTORDATASIZE
+			   : (off + len) % DISK_SECTORDATASIZE)
+			: DISK_SECTORDATASIZE;
+		memcpy (sector + start, buf + done, end - start);
+		if (diskWriteSector (d, base + s, sector) < 0) return -1;
+		done += end - start;
+	}
+	return 0;
+}
+
+// Le 'len' bytes a partir de 'offset'. Um bloco sem endereco e' tratado como
+// buraco e devolve zeros (nunca deve acontecer com o nosso cursor sequencial).
+static int myFSReadBytes (Disk *d, Inode *i, unsigned int offset,
+                          unsigned char *buf, unsigned int len) {
+	unsigned int done = 0;
+	while (done < len) {
+		unsigned int pos = offset + done;
+		unsigned int blockNum = pos / myFSsb.blockSize;
+		unsigned int off = pos % myFSsb.blockSize;
+		unsigned int chunk = myFSsb.blockSize - off;
+		if (chunk > len - done) chunk = len - done;
+
+		unsigned int addr = myFSGetBlockAddr (d, i, blockNum);
+		if (!addr)
+			memset (buf + done, 0, chunk);
+		else if (myFSBlockReadPartial (d, addr, off, buf + done, chunk) < 0)
+			return -1;
+		done += chunk;
+	}
+	return 0;
+}
+
+// Escreve 'len' bytes a partir de 'offset', alocando blocos sob demanda.
+static int myFSWriteBytes (Disk *d, Inode *i, unsigned int offset,
+                           const unsigned char *buf, unsigned int len) {
+	unsigned int done = 0;
+	while (done < len) {
+		unsigned int pos = offset + done;
+		unsigned int blockNum = pos / myFSsb.blockSize;
+		unsigned int off = pos % myFSsb.blockSize;
+		unsigned int chunk = myFSsb.blockSize - off;
+		if (chunk > len - done) chunk = len - done;
+
+		unsigned int addr = myFSGetBlockAddr (d, i, blockNum);
+		if (!addr) {
+			addr = myFSBlockAlloc();
+			if (!addr) return -1;
+			if (inodeAddBlock (i, addr) < 0) {
+				myFSBlockFree (addr);
+				return -1;
+			}
+		}
+		if (myFSBlockWritePartial (d, addr, off, buf + done, chunk) < 0)
+			return -1;
+		done += chunk;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// i-nodes e entradas de diretorio
+// ---------------------------------------------------------------------------
+
+// Todo i-node criado recebe ao menos um bloco. Isso e' importante porque a
+// API inodeFindFreeInode() considera livre qualquer i-node cujo bloco 0
+// esteja vazio.
+static unsigned int myFSFreeInodeNumber (Disk *d) {
+	unsigned int n = inodeFindFreeInode (2, d); // 1 e' a raiz
+	return (n > 0 && n <= myFSMaxInode()) ? n : 0;
+}
+
+static Inode *myFSCreateInode (Disk *d, unsigned int type) {
+	unsigned int n = myFSFreeInodeNumber (d);
+	if (!n) return NULL;
+
+	Inode *i = inodeCreate (n, d);
+	if (!i) return NULL;
+
+	unsigned int block = myFSBlockAlloc();
+	if (!block || inodeAddBlock (i, block) < 0) {
+		if (block) myFSBlockFree (block);
+		free (i);
+		return NULL;
+	}
+
+	inodeSetFileType (i, type);
+	inodeSetFileSize (i, 0);
+	inodeSetOwner (i, 0);
+	inodeSetGroupOwner (i, 0);
+	inodeSetPermission (i, type == FILETYPE_DIR ? 0755 : 0644);
+	inodeSetRefCount (i, 1);
+	if (inodeSave (i) < 0) {
+		free (i);
+		return NULL;
+	}
+	return i;
+}
+
+// Procura 'name' no diretorio 'dir'. Retorna 1 se encontrou, 0 se nao ha'
+// essa entrada e -1 em caso de erro de leitura.
+static int myFSDirFind (Disk *d, Inode *dir, const char *name,
+                        unsigned int *inodeNumber, unsigned int *index) {
+	if (!dir || !name) return -1;
+	unsigned int count = inodeGetFileSize (dir) / MYFS_DIRENTRY_SIZE;
+	unsigned char entry[MYFS_DIRENTRY_SIZE];
+
+	for (unsigned int k = 0; k < count; k++) {
+		if (myFSReadBytes (d, dir, k * MYFS_DIRENTRY_SIZE,
+		                   entry, MYFS_DIRENTRY_SIZE) < 0) return -1;
+		entry[MYFS_DIRNAME_SIZE - 1] = '\0';
+		if (strcmp ((char *)entry, name) == 0) {
+			unsigned int number = 0;
+			char2ul (&entry[MYFS_DIRNAME_SIZE], &number);
+			if (inodeNumber) *inodeNumber = number;
+			if (index) *index = k;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// Acrescenta uma entrada no fim do "arquivo" que representa o diretorio.
+static int myFSDirAdd (Disk *d, Inode *dir, const char *name,
+                       unsigned int inodeNumber) {
+	if (!dir || !name) return -1;
+	size_t len = strlen (name);
+	if (len == 0 || len > MAX_FILENAME_LENGTH || strchr (name, '/')) return -1;
+	if (myFSDirFind (d, dir, name, NULL, NULL) != 0) return -1; // duplicado/erro
+
+	unsigned char entry[MYFS_DIRENTRY_SIZE];
+	memset (entry, 0, sizeof (entry));
+	memcpy (entry, name, len);
+	ul2char (inodeNumber, &entry[MYFS_DIRNAME_SIZE]);
+
+	unsigned int offset = inodeGetFileSize (dir);
+	if (myFSWriteBytes (d, dir, offset, entry, MYFS_DIRENTRY_SIZE) < 0)
+		return -1;
+	inodeSetFileSize (dir, offset + MYFS_DIRENTRY_SIZE);
+	return inodeSave (dir);
+}
+
+// Remove uma entrada deslocando todas as seguintes uma posicao para tras.
+static int myFSDirRemove (Disk *d, Inode *dir, const char *name,
+                          unsigned int *inodeNumber) {
+	unsigned int index = 0, number = 0;
+	int found = myFSDirFind (d, dir, name, &number, &index);
+	if (found != 1) return -1;
+
+	unsigned int count = inodeGetFileSize (dir) / MYFS_DIRENTRY_SIZE;
+	unsigned char entry[MYFS_DIRENTRY_SIZE];
+
+	for (unsigned int k = index + 1; k < count; k++) {
+		if (myFSReadBytes (d, dir, k * MYFS_DIRENTRY_SIZE,
+		                   entry, MYFS_DIRENTRY_SIZE) < 0) return -1;
+		if (myFSWriteBytes (d, dir, (k - 1) * MYFS_DIRENTRY_SIZE,
+		                    entry, MYFS_DIRENTRY_SIZE) < 0) return -1;
+	}
+	inodeSetFileSize (dir, (count - 1) * MYFS_DIRENTRY_SIZE);
+	if (inodeSave (dir) < 0) return -1;
+	if (inodeNumber) *inodeNumber = number;
+	return 0;
+}
+
+// Remove '/' inicial/final e comprime '//'. Path vazio representa a raiz.
+static void myFSPathNormalize (const char *path, char *out, size_t outSize) {
+	size_t k = 0;
+	if (!path || outSize == 0) { if (outSize) out[0] = '\0'; return; }
+	for (const char *p = path; *p && k < outSize - 1; p++) {
+		if (*p == '/') {
+			if (k > 0 && out[k-1] != '/') out[k++] = *p;
+		} else {
+			out[k++] = *p;
+		}
+	}
+	while (k > 0 && out[k-1] == '/') k--;
+	out[k] = '\0';
+}
+
+static void myFSSplitPath (const char *path, char *parent, size_t parentSize,
+                           char *base, size_t baseSize) {
+	char temp[MAX_FILENAME_LENGTH + 1];
+	myFSPathNormalize (path, temp, sizeof (temp));
+	const char *last = strrchr (temp, '/');
+	if (!last) {
+		if (baseSize) { strncpy (base, temp, baseSize - 1); base[baseSize-1] = '\0'; }
+		if (parentSize) parent[0] = '\0';
+	} else {
+		size_t n = (size_t)(last - temp);
+		if (parentSize) {
+			if (n > parentSize - 1) n = parentSize - 1;
+			memcpy (parent, temp, n);
+			parent[n] = '\0';
+		}
+		if (baseSize) { strncpy (base, last + 1, baseSize - 1); base[baseSize-1] = '\0'; }
+	}
+}
+
+// Percorre um caminho a partir da raiz. Se create=1, diretorios intermediarios
+// que nao existam sao criados (o menu do simulador usa /home/moreno/...).
+// Retorna 1 (ok), 0 (nao encontrado) ou -1 (erro).
+static int myFSResolveDirPath (Disk *d, const char *path, int create,
+                               Inode **out) {
+	char temp[MAX_FILENAME_LENGTH + 1];
+	myFSPathNormalize (path, temp, sizeof (temp));
+
+	Inode *cur = inodeLoad (myFSsb.rootInode, d);
+	if (!cur) return -1;
+	if (!temp[0]) { *out = cur; return 1; }
+
+	char *p = temp;
+	while (*p) {
+		char *slash = strchr (p, '/');
+		if (slash) *slash = '\0';
+
+		unsigned int number = 0;
+		int r = myFSDirFind (d, cur, p, &number, NULL);
+		if (r < 0) { free (cur); return -1; }
+
+		if (r == 0) {
+			if (!create) { free (cur); return 0; }
+			Inode *child = myFSCreateInode (d, FILETYPE_DIR);
+			if (!child) { free (cur); return -1; }
+			if (myFSDirAdd (d, cur, p, inodeGetNumber (child)) < 0) {
+				free (child); free (cur); return -1;
+			}
+			free (child);
+			r = myFSDirFind (d, cur, p, &number, NULL);
+			if (r != 1) { free (cur); return -1; }
+		}
+
+		free (cur);
+		cur = inodeLoad (number, d);
+		if (!cur || inodeGetFileType (cur) != FILETYPE_DIR) {
+			free (cur);
+			return -1;
+		}
+		if (!slash) break;
+		p = slash + 1;
+	}
+	*out = cur;
+	return 1;
 }
 
 //Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
@@ -363,8 +773,42 @@ int myFSxMount (Disk *d, int x) {
 //criando o arquivo se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpen (Disk *d, const char *path) {
-	(void)d; (void)path;
-	return -1;
+	if (!myFSMounted || !d || d != myFSDisk || !path) return -1;
+
+	char parent[MAX_FILENAME_LENGTH + 1], base[MAX_FILENAME_LENGTH + 1];
+	myFSSplitPath (path, parent, sizeof (parent), base, sizeof (base));
+	if (!base[0]) return -1; // um arquivo nao pode ser a raiz
+
+	Inode *dir = NULL;
+	if (myFSResolveDirPath (d, parent, 1, &dir) != 1) return -1;
+
+	unsigned int number = 0;
+	int r = myFSDirFind (d, dir, base, &number, NULL);
+	Inode *file = NULL;
+
+	if (r == 0) { // arquivo novo: cria i-node e o vincula ao diretorio
+		file = myFSCreateInode (d, FILETYPE_REGULAR);
+		if (!file || myFSDirAdd (d, dir, base, inodeGetNumber (file)) < 0) {
+			free (file);
+			free (dir);
+			return -1;
+		}
+	} else if (r == 1) { // arquivo existente
+		file = inodeLoad (number, d);
+		if (!file || inodeGetFileType (file) != FILETYPE_REGULAR) {
+			free (file);
+			free (dir);
+			return -1;
+		}
+	} else {
+		free (dir);
+		return -1;
+	}
+	free (dir);
+
+	int fd = myFSNewDesc (d, file, FILETYPE_REGULAR);
+	if (fd < 0) free (file);
+	return fd;
 }
 
 //Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
@@ -374,8 +818,19 @@ int myFSOpen (Disk *d, const char *path) {
 //do próximo byte apos o ultimo lido. Retorna o numero de bytes
 //efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	(void)fd; (void)buf; (void)nbytes;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_REGULAR || !buf) return -1;
+
+	unsigned int size = inodeGetFileSize (desc->inode);
+	if (desc->pos >= size) return 0; // fim de arquivo
+
+	unsigned int n = nbytes;
+	if (n > size - desc->pos) n = size - desc->pos;
+	if (myFSReadBytes (desc->d, desc->inode, desc->pos,
+	                   (unsigned char *)buf, n) < 0) return -1;
+
+	desc->pos += n; // cursor avanca ate' o byte seguinte ao ultimo lido
+	return (int)n;
 }
 
 //Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
@@ -385,15 +840,36 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 //proximo byte apos o ultimo escrito. Retorna o numero de bytes
 //efetivamente escritos em caso de sucesso ou -1, caso contrario
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	(void)fd; (void)buf; (void)nbytes;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_REGULAR || !buf) return -1;
+	if (nbytes == 0) return 0;
+
+	if (myFSWriteBytes (desc->d, desc->inode, desc->pos,
+	                    (const unsigned char *)buf, nbytes) < 0) return -1;
+
+	unsigned int end = desc->pos + nbytes;
+	if (end > inodeGetFileSize (desc->inode))
+		inodeSetFileSize (desc->inode, end);
+	if (inodeSave (desc->inode) < 0) return -1;
+
+	desc->pos = end;
+	return (int)nbytes;
 }
 
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
 //existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
 int myFSClose (int fd) {
-	(void)fd;
-	return -1;
+	MyFSDesc *desc = myFSGetDesc (fd);
+	if (!desc || desc->type != FILETYPE_REGULAR) return -1;
+
+	int result = inodeSave (desc->inode) == 0 ? 0 : -1;
+	free (desc->inode);
+	desc->inode = NULL;
+	desc->d = NULL;
+	desc->pos = 0;
+	desc->type = 0;
+	desc->status = 0;
+	return result;
 }
 
 //Funcao para abertura de um diretorio, a partir do caminho
