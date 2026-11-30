@@ -1014,5 +1014,24 @@ int myFSCloseDir (int fd) {
 //o sistema de arquivos tenha sido registrado com sucesso.
 //Caso contrario, retorna -1
 int installMyFS (void) {
-	return -1;
+	static FSInfo fsInfo;
+	static char fsName[] = "MyFS";
+
+	fsInfo.fsid  = MYFS_FSID;
+	fsInfo.fsname = fsName;
+
+	fsInfo.isidleFn   = myFSIsIdle;
+	fsInfo.formatFn   = myFSFormat;
+	fsInfo.xMountFn   = myFSxMount;
+	fsInfo.openFn     = myFSOpen;
+	fsInfo.readFn     = myFSRead;
+	fsInfo.writeFn    = myFSWrite;
+	fsInfo.closeFn    = myFSClose;
+	fsInfo.opendirFn  = myFSOpenDir;
+	fsInfo.readdirFn  = myFSReadDir;
+	fsInfo.linkFn     = myFSLink;
+	fsInfo.unlinkFn   = myFSUnlink;
+	fsInfo.closedirFn = myFSCloseDir;
+
+	return vfsRegisterFS (&fsInfo);
 }
