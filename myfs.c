@@ -91,6 +91,7 @@ static unsigned char *myFSBitmap = NULL; // copia do mapa de bits em memoria
 // ---------------------------------------------------------------------------
 
 static void myFSZeroSector (Disk *d, unsigned long sector);
+static int myFSInitInodeArea (Disk *d);
 static int myFSSuperblockRead (Disk *d, MyFSSuperblock *sb);
 static int myFSSuperblockWrite (Disk *d, const MyFSSuperblock *sb);
 static int myFSBitmapSectorSave (unsigned int n);
@@ -146,6 +147,21 @@ static void myFSZeroSector (Disk *d, unsigned long sector) {
 	unsigned char zeros[DISK_SECTORDATASIZE];
 	memset (zeros, 0, sizeof (zeros));
 	diskWriteSector (d, sector, zeros);
+}
+
+// Inicializa todos os slots da area de i-nodes. Apos zerar os setores e'
+// preciso gravar o campo "numero" de cada slot: inodeFindFreeInode() devolve
+// inodeGetNumber() do i-node encontrado e, se esse campo estiver em zero,
+// nunca considera o slot livre. inodeCreate() ja' escreve numero + campos
+// zerados no disco, exatamente o estado de "i-node livre".
+static int myFSInitInodeArea (Disk *d) {
+	unsigned int max = myFSMaxInode();
+	for (unsigned int number = 1; number <= max; number++) {
+		Inode *i = inodeCreate (number, d);
+		if (!i) return -1;
+		free (i);
+	}
+	return 0;
 }
 
 // Le o superbloco do setor 0 e converte os bytes para unsigned int.
@@ -700,6 +716,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 	for (unsigned int s = sb.bitmapStartSector; s < sectors; s++)
 		myFSZeroSector (d, s);
 	if (myFSSuperblockWrite (d, &sb) < 0) return -1;
+	if (myFSInitInodeArea (d) < 0) return -1;
 
 	// Estado temporario para reutilizar myFSBlockAlloc() durante a formatacao.
 	myFSDisk = d;
