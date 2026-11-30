@@ -790,10 +790,21 @@ int myFSxMount (Disk *d, int x) {
 		if (sb.magic != MYFS_MAGIC || sb.version != MYFS_VERSION) return 0;
 		if (sb.sectorsPerBlock == 0 ||
 		    sb.blockSize != sb.sectorsPerBlock * DISK_SECTORDATASIZE) return 0;
-		if (sb.firstDataSector < inodeAreaBeginSector() + 1) return 0;
+		if (sb.firstDataSector !=
+		    inodeAreaBeginSector() + MYFS_INODE_SECTORS) return 0;
 		if (sb.rootInode < 1 || sb.rootInode > myFSMaxInode()) return 0;
-		if ((unsigned long)sb.bitmapStartSector + sb.bitmapNumSectors >
+
+		// A area de dados termina exatamente onde comeca o mapa de bits,
+		// que precisa ter espaco para um bit por bloco.
+		if (sb.bitmapNumSectors == 0 ||
+		    sb.bitmapStartSector < sb.firstDataSector ||
+		    (unsigned long)sb.bitmapStartSector + sb.bitmapNumSectors >
 		    diskGetNumSectors (d)) return 0;
+		if ((unsigned long)sb.firstDataSector +
+		    (unsigned long)sb.numDataBlocks * sb.sectorsPerBlock >
+		    sb.bitmapStartSector) return 0;
+		if (((unsigned long)sb.numDataBlocks + 7u) / 8u >
+		    (unsigned long)sb.bitmapNumSectors * DISK_SECTORDATASIZE) return 0;
 
 		unsigned char *bitmap = malloc (sb.bitmapNumSectors *
 		                               DISK_SECTORDATASIZE);
@@ -805,9 +816,11 @@ int myFSxMount (Disk *d, int x) {
 				return 0;
 			}
 
-		// Verifica se o i-node raiz realmente existe no disco.
+		// Verifica se o i-node raiz existe e realmente e' um diretorio.
 		Inode *root = inodeLoad (sb.rootInode, d);
-		if (!root) {
+		if (!root || inodeGetNumber (root) != sb.rootInode ||
+		    inodeGetFileType (root) != FILETYPE_DIR) {
+			free (root);
 			free (bitmap);
 			return 0;
 		}
