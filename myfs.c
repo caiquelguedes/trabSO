@@ -1,5 +1,9 @@
 /*
 *  myfs.c - Implementacao do sistema de arquivos MyFS
+* nomes: Alexya Vitoria de Jesus Silva - 202265002AB
+*		Caíque Luiz Guedes Honório de Paula - 202376026
+*		Igor da Silva Amorim - 202265140AB
+*
 */
 
 #include <stdio.h>
